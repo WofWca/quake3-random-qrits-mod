@@ -1,0 +1,277 @@
+From fb857d11406bea9e9f4e6f05ff74e5e91ee50385 Mon Sep 17 00:00:00 2001
+From: WofWca <wofwca@protonmail.com>
+Date: Fri, 27 Mar 2026 16:43:47 +0400
+Subject: [PATCH] feat: random crits / qrits / quads
+
+---
+ code/game/g_combat.c |   8 ++
+ code/game/g_cvar.h   |   2 +
+ code/game/g_local.h  |  10 +++
+ code/game/g_weapon.c | 177 +++++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 197 insertions(+)
+
+diff --git a/code/game/g_combat.c b/code/game/g_combat.c
+index 6ea2d866..85ed7618 100644
+--- a/code/game/g_combat.c
++++ b/code/game/g_combat.c
+@@ -94,6 +94,14 @@ void TossClientItems( gentity_t *self ) {
+ 		angle = 45;
+ 		for ( i = 1 ; i < PW_NUM_POWERUPS ; i++ ) {
+ 			if ( self->client->ps.powerups[ i ] > level.time ) {
++				// Check if this is just a random quad and not a real one.
++				// Not a nice and reliable way, but it works 99.9% of the time.
++				if ( i == PW_QUAD &&
++					level.time <= self->client->randomQuadTime &&
++					self->client->ps.powerups[ i ] == self->client->randomQuadTime ) {
++					continue;
++				}
++
+ 				item = BG_FindItemForPowerup( i );
+ 				if ( !item ) {
+ 					continue;
+diff --git a/code/game/g_cvar.h b/code/game/g_cvar.h
+index c9a8ad9b..ac9db4c8 100644
+--- a/code/game/g_cvar.h
++++ b/code/game/g_cvar.h
+@@ -53,6 +53,8 @@ G_CVAR( g_speed, "g_speed", "320", 0, 0, qtrue, qfalse )
+ G_CVAR( g_gravity, "g_gravity", "800", 0, 0, qtrue, qfalse )
+ G_CVAR( g_knockback, "g_knockback", "1000", 0, 0, qtrue, qfalse )
+ G_CVAR( g_quadfactor, "g_quadfactor", "3", 0, 0, qtrue, qfalse )
++G_CVAR( g_randomQuadBaseChance, "g_randomQuadBaseChance", "0.02", 0, 0, qtrue, qfalse )
++G_CVAR( g_randomQuadMeleeBaseChance, "g_randomQuadMeleeBaseChance", "0.15", 0, 0, qtrue, qfalse )
+ G_CVAR( g_weaponRespawn, "g_weaponrespawn", "5", 0, 0, qtrue, qfalse )
+ G_CVAR( g_weaponTeamRespawn, "g_weaponTeamRespawn", "30", 0, 0, qtrue, qfalse )
+ G_CVAR( g_forcerespawn, "g_forcerespawn", "20", 0, 0, qtrue, qfalse )
+diff --git a/code/game/g_local.h b/code/game/g_local.h
+index 368982bb..2f3ad6f2 100644
+--- a/code/game/g_local.h
++++ b/code/game/g_local.h
+@@ -32,6 +32,12 @@
+ #define FL_NO_HUMANS			0x00004000	// spawn point just for bots
+ #define FL_FORCE_GESTURE		0x00008000	// force gesture on client
+ 
++// TODO turn these into CVARs?
++#define RANDOM_QUAD_DURATION_DEFAULT		200
++#define RANDOM_QUAD_DURATION_GAUNTLET		300
++#define RANDOM_QUAD_DURATION_RAPID_FIRE		1500
++#define RANDOM_QUAD_RAPID_FIRE_CHECK_PERIOD	1000
++
+ // movers are things like doors, plats, buttons, etc
+ typedef enum {
+ 	MOVER_POS1,
+@@ -302,6 +308,10 @@ struct gclient_s {
+ 
+ 	int			lastKillTime;		// for multiple kill rewards
+ 
++	// When the random quad will end.
++	int			randomQuadTime;
++	int			randomQuadNextRapidfireCheckTime;
++
+ 	qboolean	fireHeld;			// used for hook
+ 	gentity_t	*hook;				// grapple hook if out
+ 
+diff --git a/code/game/g_weapon.c b/code/game/g_weapon.c
+index 8bd49853..a7c6341c 100644
+--- a/code/game/g_weapon.c
++++ b/code/game/g_weapon.c
+@@ -44,6 +44,174 @@ void G_BounceProjectile( vec3_t start, vec3_t impact, vec3_t dir, vec3_t endout
+ 	VectorMA(impact, 8192, newv, endout);
+ }
+ 
++/*
++================
++BonusRandomQuadChance
++
++Increases `baseProbability` based on player's recent kills, awards, etc.
++The "rare high moment" system.
++================
++*/
++static float BonusRandomQuadChance( gclient_t *client, float baseProbability ) {
++	float	prob = baseProbability;
++	float	odds;
++	float	mult = 1;
++	float	divisor;
++
++	divisor = 1 - prob;
++	if ( divisor == 0 ) {
++		return 1;
++	}
++	odds = prob / divisor;
++
++	if ( level.time - client->lastKillTime < 15000 &&
++		client->lastKillTime - level.startTime > 0 ) {
++		mult *= 2;
++	}
++	if ( level.time - client->lastKillTime < 7500 &&
++		client->lastKillTime - level.startTime > 0 ) {
++		mult *= 2;
++	}
++	if ( level.time - client->rewardTime < 15000 &&
++		client->rewardTime - level.startTime > 0 ) {
++		mult *= 1.5;
++	}
++	// "Comeback" bonus
++	if ( level.time - client->respawnTime < 7500 &&
++		// But not for the initial spawn.
++		client->respawnTime - level.startTime > 1000 ) {
++		mult *= 2;
++	}
++
++	// Note that these award flags last very little, a second or two.
++	if ( client->ps.eFlags & EF_AWARD_IMPRESSIVE ) {
++		mult *= 1.25;
++	}
++	if ( client->ps.eFlags & EF_AWARD_EXCELLENT ) {
++		mult *= 1.5;
++	}
++	if ( client->ps.eFlags & EF_AWARD_GAUNTLET ) {
++		mult *= 1.5;
++	}
++	if ( client->ps.eFlags & EF_AWARD_ASSIST ) {
++		mult *= 1.25;
++	}
++	if ( client->ps.eFlags & EF_AWARD_DEFEND ) {
++		mult *= 1.25;
++	}
++	if ( client->ps.eFlags & EF_AWARD_CAP ) {
++		// We have taken the enemy intelligence.
++		mult *= 10;
++	}
++
++	// Weird one, but sounds cool.
++	// A bit dubitable since this is something that players can affect directly,
++	// motivating them to reach higher speed even if there is no reason to do it
++	// otherwise.
++	// Note that Haste reaches this running speed.
++	if ( VectorLengthSquared ( client->ps.velocity ) >= Square( g_speed.value * 1.25 ) ) {
++		mult *= 1.5;
++	}
++
++	odds *= mult;
++
++	divisor = 1 + odds;
++	if ( divisor == 0 ) {
++		// Shouldn't happen, but let's check.
++		return 0;
++	}
++	prob = odds / divisor;
++
++	return prob;
++}
++
++static void CheckRandomQuad( gentity_t *ent ) {
++	int 		duration, endTime;
++	const		isRapidfire = (
++		ent->s.weapon == WP_MACHINEGUN ||
++		ent->s.weapon == WP_LIGHTNING ||
++		ent->s.weapon == WP_PLASMAGUN ||
++		ent->s.weapon == WP_BFG );
++	static int quadSound = -2;
++
++	if ( ent->client->ps.powerups[PW_QUAD] ) {
++		// Have quad (or random quad) anyway, no need to do anything.
++		return;
++	}
++	if ( ent->s.weapon == WP_GAUNTLET ) {
++		// We apply quad to gauntlet differently. See `CheckGauntletAttack`.
++		return;
++	}
++
++	if ( isRapidfire &&
++		level.time < ent->client->randomQuadNextRapidfireCheckTime ) {
++		// As if this shot didn't happen.
++		return;
++	}
++
++	ent->client->randomQuadNextRapidfireCheckTime =
++		level.time + RANDOM_QUAD_RAPID_FIRE_CHECK_PERIOD;
++
++	if ( random() >= BonusRandomQuadChance( ent->client, g_randomQuadBaseChance.value ) ) {
++		return;
++	}
++	// It's a random quad!
++
++	// TODO There is a bit of a cheating potential with this:
++	// keep shooting a rapid-fire weapon until you get crits,
++	// then switch to the shotgun or the railgun.
++	// Or maybe it's fine since you are usually running
++	// with the best weapon anyway, plus switching weapons takes time.
++	duration = isRapidfire
++		? RANDOM_QUAD_DURATION_RAPID_FIRE
++		// For non-rapid fire weapons this is purely decorative.
++		// The effect will end by the time the weapon reloads.
++		: RANDOM_QUAD_DURATION_DEFAULT;
++	endTime = level.time + duration;
++	ent->client->ps.powerups[PW_QUAD] = endTime;
++	ent->client->randomQuadTime = endTime;
++
++	// This makes sure that the quad sound is played when other players
++	// get a random crit. Normally `ent->s.powerups` is copied
++	// from `ent->client->ps.powerups` in `BG_PlayerStateToEntityState`,
++	// but apparently that happens only on the next frame or so.
++	//
++	// Also this is needed for `fire_rocket` and such,
++	// which apply "quad" effects to missiles based on `ent->s.powerups`,
++	// which, again, is not yet copied from `ent->client->ps.powerups`
++	// by the time we call the function.
++	ent->s.powerups |= (1 << PW_QUAD);
++
++	// However, for self the sound still doesn't play,
++	// so we have to play it manually here.
++	// I believe this is because weapon fire sounds
++	// are client-side predicted.
++	//
++	// This is probably something that should be done client-side,
++	// but let's not introduce client-side changes just for this.
++	if ( quadSound == -2 ) {
++		// Expensive call, so init only once.
++		quadSound = G_SoundIndex( "sound/items/damage3.wav" );
++	}
++	{
++		gentity_t	*t;
++
++		t = G_TempEntity( ent->r.currentOrigin, EV_GENERAL_SOUND );
++		t->r.svFlags |= SVF_SINGLECLIENT;
++		t->r.singleClient = ent->s.number;
++		t->s.eventParm = quadSound;
++
++		// This is basically copy-pasted
++		// from `SendPendingPredictableEvents`.
++		// We probably shouldn't be operating on such low level,
++		// but without this the sound doesn't get "attached" to the player
++		// and it simply plays at the poisition where the player was
++		// when the sound started.
++		t->s.eFlags |= EF_PLAYER_EVENT;
++		t->s.otherEntityNum = ent->client->ps.clientNum;
++	}
++}
++
+ 
+ /*
+ ======================================================================
+@@ -99,6 +267,13 @@ qboolean CheckGauntletAttack( gentity_t *ent ) {
+ 		return qfalse;
+ 	}
+ 
++	if ( !ent->client->ps.powerups[PW_QUAD] &&
++		random() < BonusRandomQuadChance( ent->client, g_randomQuadMeleeBaseChance.value ) ) {
++		const endTime = level.time + RANDOM_QUAD_DURATION_GAUNTLET;
++		ent->client->ps.powerups[PW_QUAD] = endTime;
++		ent->client->randomQuadTime = endTime;
++	}
++
+ 	if (ent->client->ps.powerups[PW_QUAD] ) {
+ 		G_AddEvent( ent, EV_POWERUP_QUAD, 0 );
+ 		s_quadFactor = g_quadfactor.value;
+@@ -805,6 +980,8 @@ FireWeapon
+ ===============
+ */
+ void FireWeapon( gentity_t *ent ) {
++	CheckRandomQuad( ent );
++
+ 	if ( ent->client->ps.powerups[PW_QUAD] ) {
+ 		s_quadFactor = g_quadfactor.value;
+ 	} else {
+-- 
+2.43.0
+
